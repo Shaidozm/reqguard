@@ -105,6 +105,17 @@ def _norm_sev(s: str) -> str:
     return s if s in SEVERITIES else "minor"
 
 
+def _items(data, key: str) -> list:
+    """Модель может вернуть {"key": [...]} или сразу [...] — принимаем оба варианта."""
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        val = data.get(key)
+        if isinstance(val, list):
+            return [x for x in val if isinstance(x, dict)]
+    return []
+
+
 def _chunks(seq, n):
     for i in range(0, len(seq), n):
         yield seq[i : i + n]
@@ -188,7 +199,7 @@ class RequirementsAgent:
             try:
                 data = self.llm.complete_json(prompts.SYSTEM, prompts.SEGMENT.replace("{doc}", numbered),
                                               tag="нарезка")
-                raw = data.get("requirements") or []
+                raw = _items(data, "requirements")
             except LLMError as exc:
                 self.notes.append(f"Нарезка LLM не удалась ({exc}); использован детерминированный парсер.")
         if not raw:
@@ -234,15 +245,15 @@ class RequirementsAgent:
                 except LLMError as exc:
                     self.notes.append(f"Батч {bi} не проверен: {exc}")
                     continue
-                for res in data.get("results", []):
+                for res in _items(data, "results"):
                     r = by_id.get(res.get("rid"))
                     if not r:
                         continue
-                    crit = res.get("criteria") or {}
+                    crit = res.get("criteria") if isinstance(res.get("criteria"), dict) else {}
                     r.criteria = {k: (crit.get(k) or "na").lower() for k in REQ_CRITERIA}
                     r.rewrite = res.get("rewrite") or ""
                     r.test = res.get("test") or ""
-                    for f in res.get("findings", []):
+                    for f in _items(res, "findings"):
                         add(scope="req", rids=[r.rid], criterion=f.get("criterion", "UNA"),
                             severity=_norm_sev(f.get("severity")), quote=f.get("quote", ""),
                             problem=f.get("problem", ""), impact=f.get("impact", ""), fix=f.get("fix", ""))
@@ -253,19 +264,19 @@ class RequirementsAgent:
                     prompts.SYSTEM,
                     prompts.EVAL_SET.format(criteria=prompts.criteria_block(), reqs=reqs_brief, doc=numbered),
                     tag="набор требований")
-                set_criteria = data.get("set_criteria", [])
-                coverage = data.get("coverage", [])
-                for c in data.get("conflicts", []):
+                set_criteria = _items(data, "set_criteria")
+                coverage = _items(data, "coverage")
+                for c in _items(data, "conflicts"):
                     qs = [q for q in (c.get("quotes") or []) if q]
                     add(scope="set", rids=c.get("rids", []), criterion="S-CNS", kind="conflict",
                         severity=_norm_sev(c.get("severity")), quote=qs[0] if qs else "", quotes=qs,
                         problem=c.get("problem", ""), fix=c.get("fix", ""))
-                for gp in data.get("gaps", []):
+                for gp in _items(data, "gaps"):
                     add(scope="set", rids=[], criterion="S-CMP", kind="gap",
                         severity=_norm_sev(gp.get("severity")), quote=gp.get("quote", ""),
                         problem=f"{gp.get('topic', '')}: {gp.get('problem', '')}".strip(": "),
                         fix=gp.get("fix", ""))
-                for o in data.get("other", []):
+                for o in _items(data, "other"):
                     add(scope="set", rids=[], criterion=o.get("criterion", "S-MOD"), kind="other",
                         severity=_norm_sev(o.get("severity")), quote=o.get("quote", ""),
                         problem=o.get("problem", ""), fix=o.get("fix", ""))
@@ -318,7 +329,7 @@ class RequirementsAgent:
             self.say("[6/8] Независимый критик (отсев ложных срабатываний)…")
             self._number(findings)
             active = [f for f in findings if f.status == "active"]
-            for bi, batch in enumerate(_chunks(active, 30), 1):
+            for bi, batch in enumerate(_chunks(active, 20), 1):
                 payload = json.dumps([{"id": f.fid, "scope": f.scope, "rids": f.rids,
                                        "criterion": f.criterion, "severity": f.severity,
                                        "quote": f.quote, "problem": f.problem} for f in batch],
@@ -331,7 +342,7 @@ class RequirementsAgent:
                     self.notes.append(f"Критик (пакет {bi}) не выполнен: {exc}")
                     continue
                 fmap = {f.fid: f for f in batch}
-                for rv in data.get("reviews", []):
+                for rv in _items(data, "reviews"):
                     f = fmap.get(rv.get("id"))
                     if not f:
                         continue
@@ -392,6 +403,8 @@ class RequirementsAgent:
                 summary = self.llm.complete_json(
                     prompts.SYSTEM, prompts.SUMMARY.format(digest=digest, decision=json.dumps(
                         decision, ensure_ascii=False)), tag="резюме")
+                if isinstance(summary, list):
+                    summary = next((x for x in summary if isinstance(x, dict)), {})
             except LLMError as exc:
                 self.notes.append(f"Резюме не сформировано: {exc}")
 
