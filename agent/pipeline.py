@@ -83,6 +83,8 @@ class RunResult:
     decision: dict
     llm_stats: dict
     notes: list
+    tests: list = field(default_factory=list)
+    questions: list = field(default_factory=list)
 
 
 def agent_version() -> str:
@@ -189,11 +191,11 @@ class RequirementsAgent:
         g = Grounder(doc.lines)
         numbered = doc.numbered()
 
-        self.say("[1/8] Детерминированный линтер…")
+        self.say("[1/9] Детерминированный линтер…")
         hits = run_rules(doc.lines)
         self.say(f"      найдено сигналов: {len(hits)}")
 
-        self.say("[2/8] Нарезка документа на требования…")
+        self.say("[2/9] Нарезка документа на требования…")
         raw = None
         if self.llm:
             try:
@@ -232,7 +234,7 @@ class RequirementsAgent:
              for r in reqs], ensure_ascii=False, indent=0)
 
         if self.llm:
-            self.say("[3/8] Проверка каждого требования (10 критериев)…")
+            self.say("[3/9] Проверка каждого требования (10 критериев)…")
             batches = list(_chunks(reqs, self.batch_size))
             for bi, batch in enumerate(batches, 1):
                 payload = json.dumps([{"rid": r.rid, "doc_ref": r.doc_ref, "section": r.section,
@@ -258,7 +260,7 @@ class RequirementsAgent:
                             severity=_norm_sev(f.get("severity")), quote=f.get("quote", ""),
                             problem=f.get("problem", ""), impact=f.get("impact", ""), fix=f.get("fix", ""))
 
-            self.say("[4/8] Проверка набора требований (8 критериев, конфликты, пробелы)…")
+            self.say("[4/9] Проверка набора требований (8 критериев, конфликты, пробелы)…")
             try:
                 data = self.llm.complete_json(
                     prompts.SYSTEM,
@@ -283,9 +285,9 @@ class RequirementsAgent:
             except LLMError as exc:
                 self.notes.append(f"Проверка набора не выполнена: {exc}")
         else:
-            self.say("[3-4/8] Режим --offline: LLM-проверки пропущены.")
+            self.say("[3-4/9] Режим --offline: LLM-проверки пропущены.")
 
-        self.say("[5/8] Верификация цитат и слияние с линтером…")
+        self.say("[5/9] Верификация цитат и слияние с линтером…")
         for f in findings:
             f.rids = [x for x in (f.rids or []) if x in by_id]  # модель иногда путает R-xx с номерами строк
             qs = f.quotes or [f.quote]
@@ -326,7 +328,7 @@ class RequirementsAgent:
                 kind="" if scope == "req" else "other")
 
         if self.llm and self.use_critic:
-            self.say("[6/8] Независимый критик (отсев ложных срабатываний)…")
+            self.say("[6/9] Независимый критик (отсев ложных срабатываний)…")
             self._number(findings)
             active = [f for f in findings if f.status == "active"]
             for bi, batch in enumerate(_chunks(active, 20), 1):
@@ -355,7 +357,7 @@ class RequirementsAgent:
                     elif verdict == "adjust":
                         f.severity = _norm_sev(rv.get("severity") or f.severity)
         else:
-            self.say("[6/8] Критик пропущен.")
+            self.say("[6/9] Критик пропущен.")
 
         # стабильная сортировка и окончательная нумерация
         order = {s: i for i, s in enumerate(SEVERITIES)}
@@ -363,7 +365,7 @@ class RequirementsAgent:
                                      order[f.severity], f.line_start))
         self._number(findings)
 
-        self.say("[7/8] Скоринг и решение о готовности…")
+        self.say("[7/9] Скоринг и решение о готовности…")
         active = [f for f in findings if f.status == "active"]
         for r in reqs:
             mine = [f for f in active if r.rid in f.rids]
@@ -390,9 +392,37 @@ class RequirementsAgent:
             decision = {"code": "green", "title": "ГОТОВ", "rule": "критичных и существенных дефектов нет"}
         decision.update(quality_index=quality, counts=counts)
 
+        tests, questions = [], []
+        if self.llm:
+            self.say("[8/9] Тест-зонд и уточняющие вопросы…")
+            defects = json.dumps([{"id": f.fid, "rids": f.rids, "severity": f.severity, "problem": f.problem}
+                                  for f in active if f.severity in ("critical", "major")][:40], ensure_ascii=False)
+            try:
+                data = self.llm.complete_json(
+                    prompts.SYSTEM, prompts.PROBE.format(reqs=reqs_brief, defects=defects, doc=numbered),
+                    tag="тест-зонд")
+                tests = _items(data, "tests")
+                questions = _items(data, "questions")
+                for t in tests:
+                    t["rids"] = [x for x in (t.get("rids") or []) if x in by_id]
+                    t["status"] = "blocked" if str(t.get("status", "")).lower() == "blocked" else "ok"
+                    m = g.locate(t.get("quote", "")) if t.get("quote") else None
+                    t["lines"] = [m.line_start, m.line_end] if m and m.found else []
+                for q in questions:
+                    q["rids"] = [x for x in (q.get("rids") or []) if x in by_id]
+            except LLMError as exc:
+                self.notes.append(f"Тест-зонд не выполнен: {exc}")
+        blocked = sum(1 for t in tests if t["status"] == "blocked")
+        decision.update(tests_total=len(tests), tests_blocked=blocked)
+        if blocked and decision["code"] == "green":
+            decision.update(code="yellow", title="ГОТОВ С УСЛОВИЯМИ",
+                            rule=f"заблокировано тест-кейсов: {blocked} из {len(tests)}")
+        elif blocked:
+            decision["rule"] += f"; тест-зонд: заблокировано {blocked} из {len(tests)} тест-кейсов"
+
         summary = {}
         if self.llm:
-            self.say("[8/8] Итоговое резюме…")
+            self.say("[9/9] Итоговое резюме…")
             digest = json.dumps({
                 "requirements": len(reqs), "counts": counts, "quality_index": quality,
                 "findings": [{"id": f.fid, "rids": f.rids, "criterion": f.criterion, "severity": f.severity,
@@ -401,8 +431,11 @@ class RequirementsAgent:
             }, ensure_ascii=False)
             try:
                 summary = self.llm.complete_json(
-                    prompts.SYSTEM, prompts.SUMMARY.format(digest=digest, decision=json.dumps(
-                        decision, ensure_ascii=False)), tag="резюме")
+                    prompts.SYSTEM, prompts.SUMMARY.format(
+                        digest=digest, decision=json.dumps(decision, ensure_ascii=False),
+                        probe=json.dumps([{"id": t.get("id"), "status": t["status"], "title": t.get("title"),
+                                           "blocker": t.get("blocker", "")} for t in tests], ensure_ascii=False)),
+                    tag="резюме")
                 if isinstance(summary, list):
                     summary = next((x for x in summary if isinstance(x, dict)), {})
             except LLMError as exc:
@@ -415,10 +448,10 @@ class RequirementsAgent:
             duration_s=round(time.time() - t0, 1),
             model=self.llm.label if self.llm else "— (offline: только правила)",
             agent_version=f"{AGENT_NAME} {agent_version()}",
-            mode="LLM + правила + критик" if self.llm and self.use_critic else (
+            mode="LLM + правила + критик + тест-зонд" if self.llm and self.use_critic else (
                 "LLM + правила" if self.llm else "offline (правила)"),
             requirements=reqs, findings=findings, set_criteria=set_criteria, coverage=coverage,
-            summary=summary, decision=decision,
+            summary=summary, decision=decision, tests=tests, questions=questions,
             llm_stats=asdict(self.llm.stats) if self.llm else {}, notes=self.notes)
 
     @staticmethod
@@ -437,6 +470,7 @@ def to_json(res: RunResult) -> dict:
         "requirements": [asdict(r) for r in res.requirements],
         "findings": [asdict(f) for f in res.findings],
         "set_criteria": res.set_criteria, "coverage": res.coverage,
+        "test_probe": res.tests, "questions": res.questions,
         "llm_stats": {k: v for k, v in res.llm_stats.items() if k != "log"}, "notes": res.notes,
     }
     return d

@@ -38,7 +38,9 @@ def render_markdown(res: RunResult) -> str:
     w(f"**Документ:** «{res.doc.title}»  ")
     w(f"**Вердикт:** {DEC_ICON[d['code']]} **{d['title']}** · Индекс качества: **{d['quality_index']}/100** · "
       f"Требований: **{len(reqs)}** · Нарушений: **{len(active)}** "
-      f"({', '.join(f'{SEV_ICON[s]} {SEV_RU[s]}: {d['counts'][s]}' for s in SEVERITIES)})\n")
+      f"({', '.join(f'{SEV_ICON[s]} {SEV_RU[s]}: {d['counts'][s]}' for s in SEVERITIES)})"
+      + (f" · Тест-зонд: ⛔ {d['tests_blocked']} из {d['tests_total']} тестов заблокировано"
+         if d.get("tests_total") else "") + "\n")
 
     # 1. Паспорт
     w("## 1. Паспорт прогона\n")
@@ -156,14 +158,61 @@ def render_markdown(res: RunResult) -> str:
         uncovered = sum(1 for c in res.coverage if not c.get("covered_by"))
         w(f"\nНе покрыто критериями приёмки: **{uncovered} из {len(res.coverage)}**.\n")
 
-    # 7. Сводка
-    w("## 7. Сводка\n")
+    # 7. Тест-зонд
+    if res.tests:
+        blocked = [t for t in res.tests if t.get("status") == "blocked"]
+        w("## 7. Тест-зонд: можно ли по документу написать тесты\n")
+        w(f"Агент попытался написать **{len(res.tests)}** тест-кейсов, выводя ожидаемый результат только из текста "
+          f"документа. **Заблокировано: {len(blocked)}** — для них результат по документу определить нельзя; "
+          f"это прямое доказательство непроверяемости или противоречивости требований.\n")
+        w("| № | Требования | Сценарий | Дано | Когда | Тогда (ожидаемый результат) | Статус |")
+        w("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+        for t in res.tests:
+            st = "✅ можно" if t.get("status") == "ok" else "⛔ заблокирован"
+            w(f"| {t.get('id', '')} | {', '.join(t.get('rids') or []) or '—'} | {_c(t.get('title'))} | "
+              f"{_c(t.get('given'))} | {_c(t.get('when'))} | {_c(t.get('then'))} | {st} |")
+        if blocked:
+            w("\n**Почему тесты заблокированы:**\n")
+            w("| № | Блокер | Место и цитата |\n| :--- | :--- | :--- |")
+            for t in blocked:
+                ln = t.get("lines") or []
+                loc = fmt_lines(ln[0], ln[1]) + ": " if ln else ""
+                w(f"| {t.get('id', '')} | {_c(t.get('blocker'))} | {loc}«{_q(t.get('quote'), 110)}» |")
+        w("")
+
+    # 8. Уточняющие вопросы
+    if res.questions:
+        pr = {"high": "🔴 Высокий", "medium": "🟠 Средний", "low": "🟡 Низкий"}
+        order = {"high": 0, "medium": 1, "low": 2}
+        w("## 8. Уточняющие вопросы к аналитику и владельцу продукта\n")
+        w("Без ответов эти места нельзя однозначно реализовать или проверить. Для ускорения согласования "
+          "агент предлагает варианты ответа — заказчику достаточно выбрать.\n")
+        w("| № | Приоритет | Вопрос | Что сломается без ответа | Требования | Варианты ответа |")
+        w("| :--- | :--- | :--- | :--- | :--- | :--- |")
+        for q in sorted(res.questions, key=lambda x: order.get(str(x.get("priority")).lower(), 3)):
+            opts = " / ".join(f"({chr(1072 + i)}) {_c(o)}" for i, o in enumerate(q.get("options") or []))
+            w(f"| {q.get('id', '')} | {pr.get(str(q.get('priority')).lower(), _c(q.get('priority')))} | "
+              f"{_c(q.get('question'))} | {_c(q.get('why'))} | {', '.join(q.get('rids') or []) or '—'} | {opts} |")
+        w("")
+
+    # 9. Сводка
+    w("## 9. Сводка\n")
     w(f"* Требований выделено: **{len(reqs)}** (с подтверждённой цитатой: {sum(r.grounded for r in reqs)}).")
     w(f"* Нарушений всего: **{len(active)}** — по требованиям: {len(req_f)}, по набору: {len(set_f)}.")
     for sv in SEVERITIES:
         w(f"  * {SEV_ICON[sv]} {SEV_RU[sv]}: {d['counts'][sv]}")
     dropped = [f for f in res.findings if f.status != "active"]
     w(f"* Отсеяно критиком/верификацией цитат: {len(dropped)} (см. Приложение Б).")
+    by_crit: dict[str, int] = {}
+    for f in active:
+        name = REQ_CRITERIA.get(f.criterion, SET_CRITERIA.get(f.criterion, (f.criterion,)))[0]
+        by_crit[name] = by_crit.get(name, 0) + 1
+    w("* Нарушения по критериям: " + ", ".join(f"{k} — {v}" for k, v in
+                                              sorted(by_crit.items(), key=lambda x: -x[1])) + ".")
+    if d.get("tests_total"):
+        w(f"* Тест-зонд: заблокировано **{d['tests_blocked']} из {d['tests_total']}** тест-кейсов.")
+    if res.questions:
+        w(f"* Уточняющих вопросов к заказчику: **{len(res.questions)}**.")
     w(f"* Индекс качества документа: **{d['quality_index']}/100**.\n")
     crit = [f for f in active if f.severity == "critical"]
     w("**Критичные дефекты** (непроверяемые, противоречивые, неполные формулировки):\n")
@@ -175,8 +224,8 @@ def render_markdown(res: RunResult) -> str:
         w("Критичных дефектов не выявлено.")
     w("")
 
-    # 8. Итог
-    w("## 8. Итог\n")
+    # 10. Итог
+    w("## 10. Итог\n")
     w(f"### {DEC_ICON[d['code']]} {d['title']}\n")
     if s.get("readiness_dev"):
         w(f"**Разработка:** {s['readiness_dev']}\n")
@@ -193,7 +242,7 @@ def render_markdown(res: RunResult) -> str:
         for f in [f for f in active if f.severity in ("critical", "major")][:8]:
             w(f"1. **{f.fid}** — {_c(f.fix or f.problem)}")
     w("")
-    if s.get("questions"):
+    if s.get("questions") and not res.questions:
         w("**Открытые вопросы к заказчику:**\n")
         for q in s["questions"]:
             w(f"- {q}")
@@ -221,7 +270,11 @@ def render_markdown(res: RunResult) -> str:
         w("")
     w(f"*Отчёт сформирован автоматически агентом {res.agent_version}. "
       f"Источник каждого замечания: LLM, детерминированное правило или оба; все цитаты сверены с текстом документа.*")
-    return "\n".join(out) + "\n"
+    md = "\n".join(out) + "\n"
+    # модель иногда пишет номер строки как «R-104» — превращаем несуществующие R-xx в «стр. N»
+    valid = {r.rid for r in reqs}
+    return re.sub(r"\bR-(\d+)\b",
+                  lambda m: m.group(0) if m.group(0) in valid else f"стр. {int(m.group(1))}", md)
 
 
 # --------------------------------------------------------------------- HTML
